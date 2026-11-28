@@ -1,0 +1,51 @@
+# Written by kit.py - regenerate, do not edit. Units mm, degrees.
+# Block frame: origin at the top-face centre, Z up out of the top face,
+#   X along the hole row toward the 0.1 hole.
+# Marker frame: centred on the pocket floor (paper thickness ~0.1 mm
+#   neglected), axes parallel to the block frame (marker top edge toward
+#   the holes: marker +Y = block +Y). The pocket is keyed: its -X/-Y
+#   corner is chamfered 2.0 mm, as is the card's (marker bottom-left,
+#   out/marker_card_id3.*), so the card fits only that way round.
+# Hole top centre: on the top face, on the hole axis; the hole runs -Z.
+block:
+  size_mm: [100.00, 60.00, 35.00]
+marker:
+  id: 3
+  size_mm: 21.00
+  pocket_mm: [25.00, 25.00, 0.60]
+  T_block_marker:
+    xyz_mm: [0.00, -14.50, -0.60]
+    rpy_deg: [0.0, 0.0, 0.0]
+holes:
+  - name: c0.5
+    nominal_diameter_mm: 20.50
+    nominal_clearance_mm: 0.50
+    depth_mm: 25.00
+    entry_chamfer_mm: 2.00   # x 45 deg
+    top_centre_block_mm: [-30.00, 13.10, 0.00]
+    T_marker_hole:
+      xyz_mm: [-30.00, 27.60, 0.60]
+      rpy_deg: [0.0, 0.0, 0.0]
+  - name: c0.2
+    nominal_diameter_mm: 20.20
+    nominal_clearance_mm: 0.20
+    depth_mm: 25.00
+    entry_chamfer_mm: 2.00   # x 45 deg
+    top_centre_block_mm: [0.00, 13.10, 0.00]
+    T_marker_hole:
+      xyz_mm: [0.00, 27.60, 0.60]
+      rpy_deg: [0.0, 0.0, 0.0]
+  - name: c0.1
+    nominal_diameter_mm: 20.10
+    nominal_clearance_mm: 0.10
+    depth_mm: 25.00
+    entry_chamfer_mm: 2.00   # x 45 deg
+    top_centre_block_mm: [30.00, 13.10, 0.00]
+    T_marker_hole:
+      xyz_mm: [30.00, 27.60, 0.60]
+      rpy_deg: [0.0, 0.0, 0.0]
+peg:   # frame: origin at the tip-face centre, Z out of the tip
+  diameter_mm: 20.00
+  length_mm: 70.00
+  tip_chamfer_mm: 1.00   # x 45 deg
+  top_chamfer_mm: 0.50   # x 45 deg

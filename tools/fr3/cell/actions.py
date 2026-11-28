@@ -36,6 +36,10 @@ import core
 
 HERE = pathlib.Path(__file__).resolve().parent
 POSES_PATH = HERE / 'config' / 'poses.yaml'
+# grip_node's sequences: PAUSE stops them (grip_node has no pause), and
+# 'stop after current move' lets them run to their end.
+GRIP_SEQUENCES = ('grip', 'place', 'place_b', 'grasp_peg', 'insert', 'extract',
+                  'release_peg')
 TORQUE_ATTEMPT_S = 30.0      # the banner remembers a refused torque press this long
 IMP_RELOAD_GRACE_S = 15.0    # impedance controller missing this long after a driver restart: reload it
 LADDER_FLOOR_M = core.FLOOR_Z_MM / 1000.0
@@ -58,6 +62,7 @@ class Params:
     grip_cube_mm: float = 55.0        # drawer: the cube GRIP grips
     grip_force_n: float = 20.0        # drawer: the Hand's grasp force
     b_slot: int = 1                   # drawer: PLACE AT B's slot (SLOTS_PLAN.md)
+    insert_hole: int = 1              # INSERT's hole: 1 = 0.5 mm, 2 = 0.2 mm, 3 = 0.1 mm
     setpoint_mm: float = float(core.SETPOINT_MM_DEFAULT)
     axis: str = core.AXIS_CHOICES[0]
     over_lead: str = core.OVER_LEAD_DEFAULT
@@ -76,14 +81,17 @@ def load_poses(path=None):
 class Recorder:
     """ros2 bag record, auto-named beside the cell traces. Not the 1 kHz
     robot state (state_recorder does that, and it loads the robot NIC) and
-    not the images."""
+    not the images. /parameter_events carries every gain and slew change the
+    controller accepted, stamped; /franka_gripper/joint_states the finger
+    width (/joint_states shows the fingers at 0)."""
 
     TOPICS = [core.ROBOT_STATE_RELAY, '/joint_states', '/aruco/pose',
               '/aruco/pose_raw', core.TRACK_STATUS_TOPIC, core.EQUILIBRIUM_TOPIC,
               f'/{core.IMPEDANCE_CONTROLLER}/transition_event',
               '/trajectory_execution_event', '/cell_panel/heartbeat',
               '/tf', '/tf_static', '/aruco/target_pose_raw', core.GRIP_STATUS_TOPIC,
-              core.POSE_TOPIC, core.RAW_POSE_TOPIC, core.POSE_QUALITY_TOPIC]
+              core.POSE_TOPIC, core.RAW_POSE_TOPIC, core.POSE_QUALITY_TOPIC,
+              '/parameter_events', '/franka_gripper/joint_states']
 
     def __init__(self):
         self.proc, self.t0, self.path = None, None, None
@@ -512,9 +520,10 @@ class Cell:
         """PAUSE / RESUME. Position: the Tk panel's pause (halt, keep the run, resume
         from rest). Torque: pin the equilibrium where the arm is; while
         tracking there is no pause interface (TODO C3), so it stops tracking."""
-        if self.busy in ('grip', 'place', 'place_b'):
+        if self.busy in GRIP_SEQUENCES:
             self.n.grip_stop()
-            self.say(f'PAUSE during {self.busy.upper()}: grip_node has no pause - stopped it; '
+            self.say(f'PAUSE during {self.busy.replace("_", " ").upper()}: grip_node has no '
+                     'pause - stopped it; '
                      'it holds where the arm is. Press it again to redo it from the start.')
             self.trace({'rec': 'pause_grip', 'busy': self.busy})
             return
@@ -556,8 +565,9 @@ class Cell:
             self.say('stop after current move: nothing is running (a setpoint '
                      'glide always runs to its end)')
             return
-        if self.busy in ('grip', 'place', 'place_b'):
-            self.say(f'stop after current move: {self.busy.upper()} is one move and runs to '
+        if self.busy in GRIP_SEQUENCES:
+            self.say(f'stop after current move: {self.busy.replace("_", " ").upper()} is one '
+                     'move and runs to '
                      'its end - STOP NOW stops it now')
             return
         self.abort = True
@@ -630,6 +640,8 @@ class Cell:
         if (self.busy and prev == core.MODE_MOVE
                 and (self.gate_on or mode == core.MODE_REFLEX)):
             self.n.halt()
+        if self.busy in GRIP_SEQUENCES and prev == core.MODE_MOVE and mode != core.MODE_MOVE:
+            self.n.grip_stop()              # grip_node stops itself too; this is faster
         self._mode_log.append((time.time(), prev, mode))
 
     def _drain_mode_log(self):
@@ -1428,6 +1440,38 @@ class Cell:
         self.setpoint = None
         self.trace({'rec': 'place', 'ok': ok, 'msg': msg})
         self.say(f'PLACE: {msg}')
+        return ok, msg
+
+    def peg(self, what):
+        """GRASP PEG, INSERT, EXTRACT or RELEASE PEG on grip_node. INSERT and
+        EXTRACT drive the equilibrium (never with TRACK); grip_node applies
+        its insert gains and puts the operator's back itself."""
+        self.abort = self.stopped = False
+        moves = what in ('insert', 'extract')
+        if moves:
+            why = self.blocked()
+            if why is not None:
+                return False, why
+            if self.tracking:
+                return False, (f'end TRACK first - {what.upper()} and TRACK both drive '
+                               'the equilibrium')
+        extra = {'insert_hole': float(self.params.insert_hole)} if what == 'insert' else {}
+        ok, msg = self.n.set_grip_params({**extra, **self._grip_box()})
+        if not ok:
+            return False, f'could not hand the hole and the box to {core.GRIP_NODE} ({msg})'
+        if self.abort:
+            return False, f'{what.upper()} not started: STOP NOW'
+        label = what.replace('_', ' ').upper()
+        if what == 'insert':
+            i = int(self.params.insert_hole)
+            label += f' hole {i} ({core.INSERT_HOLES[i - 1]} mm)'
+        self.say(f'{label}...' + ('  STOP NOW relaxes it where the arm is' if moves else ''))
+        self.setpoint = None
+        ok, msg = self.n.call_trigger(self.n.peg_cli[what], core.INSERT_CALL_TIMEOUT_S,
+                                      'grip_node')
+        self.setpoint = None
+        self.trace({'rec': what, 'ok': ok, 'msg': msg, **extra})
+        self.say(f'{label}: {msg}')
         return ok, msg
 
     def stop_tracking(self):

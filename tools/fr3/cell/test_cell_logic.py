@@ -493,3 +493,68 @@ def test_the_quality_keys_go_stale_with_the_vision_node():
     n._quality_at -= core.QUALITY_STALE_S + 0.1              # the vision node went quiet
     assert ros_node.CellNode.veto(n) == (None, None)
     assert ros_node.CellNode.depth_agree(n) is None
+
+
+# ---------------------------------------------------------------- peg-in-hole
+
+def test_insert_needs_the_peg_the_hold_and_a_recent_sighting_of_the_block():
+    peg = dict(grip_node_up=True, grip={'peg': 'true'}, grip_target_age=5.0)
+    assert L.enable(torque(**peg), ST)['insert'].ok
+    assert 'GRASP PEG' in L.enable(torque(grip_node_up=True, grip_target_age=5.0),
+                                   ST)['insert'].why
+    assert 'not been seen' in L.enable(
+        torque(grip_node_up=True, grip={'peg': 'true'}), ST)['insert'].why
+    old = L.INSERT_TARGET_MAX_AGE_S + 1
+    assert 'last seen' in L.enable(torque(**{**peg, 'grip_target_age': old}), ST)['insert'].why
+    for bad in (tracking(**peg), torque(floating=True, **peg), position(**peg)):
+        assert not L.enable(bad, ST)['insert'].ok
+    busy = dict(peg, grip={'peg': 'true', 'state': 'busy'})
+    assert not L.enable(torque(**busy), ST)['insert'].ok
+
+
+def test_the_peg_in_the_block_blocks_every_other_motion():
+    """Only EXTRACT (or RELEASE PEG) may move it: no ALIGN, GOTO, SETPOINT,
+    TRACK or second INSERT, and no GRIP."""
+    inb = dict(grip_node_up=True, grip={'peg': 'true', 'inserted': 'true'},
+               grip_target_age=5.0)
+    en = L.enable(torque(**inb), ST)
+    assert en['extract'].ok and en['release_peg'].ok
+    for name in ('setpoint_plus', 'setpoint_minus', 'insert', 'grip', 'grasp_peg'):
+        assert not en[name].ok, name
+    assert 'EXTRACT' in en['setpoint_plus'].why
+    en = L.enable(position(**inb), ST)
+    for name in ('translate', 'level', 'goto:home'):
+        assert not en[name].ok and 'EXTRACT' in en[name].why, name
+    assert not L.enable(torque(track={'state': 'idle'}, **inb), ST)['track'].ok
+
+
+def test_a_peg_of_unknown_state_allows_only_release_or_grasp():
+    unk = dict(grip_node_up=True, grip={'peg': 'unknown'}, grip_target_age=5.0)
+    en = L.enable(torque(**unk), ST)
+    assert en['release_peg'].ok and en['grasp_peg'].ok
+    for name in ('insert', 'extract', 'grip', 'setpoint_plus'):
+        assert not en[name].ok, name
+
+
+def test_grasp_and_release_peg_wait_for_grip_node_and_track():
+    up = dict(grip_node_up=True)
+    assert L.enable(torque(**up), ST)['grasp_peg'].ok
+    assert not L.enable(tracking(**up), ST)['grasp_peg'].ok
+    assert not L.enable(torque(grip={'state': 'busy'}, **up), ST)['grasp_peg'].ok
+    assert 'not holding the peg' in L.enable(torque(**up), ST)['release_peg'].why
+    cube = dict(grip={'holding': 'true', 'peg': 'true'}, **up)
+    assert 'PLACE' in L.enable(torque(**cube), ST)['release_peg'].why
+
+
+def test_gains_wait_while_grip_node_runs():
+    """INSERT/EXTRACT set their gains and put the operator's back at the end:
+    a preset applied mid-run would be overwritten (and act on a loaded spring)."""
+    busy = dict(grip_node_up=True, grip={'state': 'busy'}, gains_pending=True)
+    assert not L.enable(torque(**busy), ST)['preset'].ok
+    assert not L.enable(torque(**busy), ST)['apply_gains'].ok
+
+
+def test_pause_and_stop_after_know_the_peg_sequences():
+    import actions
+    for name in ('grasp_peg', 'insert', 'extract', 'release_peg'):
+        assert name in actions.GRIP_SEQUENCES

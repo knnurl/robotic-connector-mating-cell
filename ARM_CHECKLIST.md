@@ -243,6 +243,65 @@ every depth pose.
 - **Afterwards I compare** with the Phase 1 baseline. The integrator's
   hunting must be no worse, and the veto rate under 5 %.
 
+## 8. Peg-in-hole insertion (built offline 2026-10-20, INSERTION_PLAN.md)
+
+Nothing here has run on the arm yet. Every step is a panel button; STOP NOW
+and the E-stop stay in reach. Record everything: REC on, and state_recorder
+in a third terminal (it now logs the commanded torque - rebuild
+`mating_controller` once for that).
+
+**Before:**
+- [ ] **Print the kit** (`hardware/insertion_kit/README.md`): the hole block,
+  the peg, the tolerance coupon. Measure each hole and the peg with
+  calipers or pin gauges and write the numbers into the run folder's notes.
+  A hole tighter than the peg: ream it or skip it.
+- [ ] **The marker card:** print `out/marker_card_id3.pdf` at 100 % (check its
+  50 mm bar), cut along the line, stick it in the keyed pocket (the cut
+  corner in the chamfered corner). On `/aruco/debug_image` the marker's +Y
+  axis must point at the holes. A card turned 90 deg sends INSERT to the
+  wrong hole.
+- [ ] **Clamp the block on the box under B** (its top must be about 98 mm or
+  more above the base; INSERT refuses lower and says how high). **Level:**
+  check the block's top with a spirit level or a phone inclinometer - within
+  0.5 deg. The hole axis is taken as vertical; a 2 deg lean jams the 0.2
+  and 0.1 mm holes.
+- [ ] **Launch T2 with `target_marker_id:=3`** - the block is the target.
+
+**On the arm:**
+- [ ] **a. GRASP PEG.** HOLD, hold the peg between the open fingers, GRASP
+  PEG. Caliper: the peg must stick out **35.5 +- 2 mm** past the fingertips
+  (the tip is then 45 mm below the TCP, `insert_grip_from_tip_m`). This is
+  required, not optional: the depth calls tolerate grip and vision height
+  errors of about +-3.5 mm together. Else re-grasp. Keep: the protrusion.
+- [ ] **b. The top face and the search (a MISS on purpose).** Aim at a spot
+  on the flat top, away from the holes:
+  `ros2 param set /grip_node insert_holes_marker_m "[-0.030, 0.0276, 0.0006, 0.0, 0.0276, 0.0006, 0.030, 0.0276, 0.0006, 0.0, 0.008, 0.0006]"`
+  and `ros2 param set /grip_node insert_hole 4.0`, then start it from that
+  terminal - `ros2 service call /grip_node/insert std_srvs/srv/Trigger {}` -
+  because the panel's INSERT sends its own hole (1-3) first. The panel's
+  STOP NOW still stops it.
+  **Pass:** contact on the top face (status 'contact', `'stalled'` is fine),
+  the spiral runs, MISS after it, the arm relaxed, your gains back. **Keep:**
+  the grip trace - its 'peg' records show whether the tip really follows
+  the spiral against the arm's friction (the search's lead integrator is
+  sized for a 6.5 N breakaway, measured nowhere at 400 N/m yet), and its
+  'peg_start' record the starting tilt. After the MISS the peg counts as at
+  the block: EXTRACT (it lifts straight up), then put insert_holes_marker_m
+  and insert_hole back (or restart grip_node).
+- [ ] **c. Hole 1 (0.5 mm), 5 times:** INSERT, then EXTRACT.
+  **Pass:** seated each time (straight in, or after a search), axial peak
+  under 20 N in the trace, no reflex, your gains back.
+- [ ] **d. Hole 1 with a vision error on purpose:** shift hole 1's x in
+  insert_holes_marker_m by +1, +2, +3 mm (e.g. -0.029, -0.028, -0.027),
+  5 times each. **Pass:** >= 9/10 seated at <= 2 mm; at 3 mm, seated or a
+  MISS that relaxes.
+- [ ] **e. Holes 2 (0.2 mm) and 3 (0.1 mm), 5 times each.** Pass: >= 9/10 at
+  0.2 mm. 0.1 mm is the stretch goal: record whatever happens (JAM is an
+  answer; it should relax and EXTRACT should pull it out).
+- [ ] **f. STOP NOW during a search** (step b's spot): the arm stops where it
+  is, relaxed - no push into the block - and your gains are back.
+- [ ] **g. RELEASE PEG** with the peg out of the block. Hand over `runs/<date>/`.
+
 ## Open, but not for this session
 
 - The controller-side items C1-C5 and C7-C9 in

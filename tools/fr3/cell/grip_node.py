@@ -57,11 +57,14 @@ from diagnostic_msgs.msg import DiagnosticStatus, KeyValue      # noqa: E402
 from franka_msgs.action import Grasp, Move                      # noqa: E402
 from franka_msgs.msg import FrankaRobotState                    # noqa: E402
 from geometry_msgs.msg import PoseStamped                       # noqa: E402
-from rcl_interfaces.srv import GetParameters                    # noqa: E402
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue  # noqa: E402
+from rcl_interfaces.srv import GetParameters, SetParametersAtomically  # noqa: E402
+from sensor_msgs.msg import JointState                          # noqa: E402
 from std_srvs.srv import Trigger                                # noqa: E402
 
 import core                                                     # noqa: E402
 import grip_logic as G                                          # noqa: E402
+import insert_logic as IL                                       # noqa: E402
 from state_relay import start_throttle, stop_throttle           # noqa: E402
 
 RATE_HZ = 50.0
@@ -104,6 +107,23 @@ DEFAULTS = {
     'grip_target_max_tilt_deg': 10.0,
     'grip_surface_normal': 'level',
     'grip_carry_clearance_m': 0.03,
+    # --- peg-in-hole (INSERTION_PLAN.md): the kit, then insert_logic's thresholds
+    'insert_hole': 1.0,                 # 1, 2 or 3 (a double: the panel sends doubles)
+    'insert_holes_marker_m': [-0.030, 0.0276, 0.0006, 0.0, 0.0276, 0.0006,
+                              0.030, 0.0276, 0.0006],
+    'insert_hole_depth_m': 0.025,
+    'insert_peg_diameter_m': 0.020,
+    'insert_grip_from_tip_m': 0.045,
+    'insert_grasp_force_n': 40.0,
+    'insert_k_pos_tool': [400.0, 400.0, 800.0],
+    'insert_k_rot_tool': [15.0, 15.0, 30.0],
+    'insert_damping_ratio': 1.0,
+    'insert_target_max_age_s': 120.0,
+    'insert_approach_tol_m': 0.003,
+    'insert_approach_tol_deg': 0.5,
+    'insert_approach_settle_s': 15.0,
+    **{f'insert_{f}': float(getattr(IL.InsertParams(), f))
+       for f in IL.InsertParams.__dataclass_fields__},
 }
 FRICTION_N = 6.5                 # tracking_law kFrictionBreakawayN
 FRICTION_NM = 0.6                # tracking_law kFrictionBreakawayNm
@@ -147,6 +167,14 @@ class GripNode(Node):
         self._stop = threading.Event()
         self._stop_t = -math.inf         # monotonic time of the last ~/stop
         self.holding = None              # (grasp tcp pose, marker R, T_tcp_ee) while gripped
+        self.peg = False                 # GRASP PEG closed the Hand on the peg
+        self.peg_unknown = False         # started with the Hand closed at the peg's width
+        self.peg_ctx = None              # (top, axis, R, L, T_tcp_ee) of the run in progress
+        self.slew_mps = 0.05             # the controller's setpoint slew (relax waits on it)
+        self.insert_gains_on = False     # the insert gains went out: a restore is owed
+        self.pending_gains = None        # gains a run could not put back (owed to the next)
+        self._machine = None             # the Inserter of the run in progress
+        self.inserted = None             # (top, axis, R, T_tcp_ee) while the peg is in the block
         self.last_eq = None              # the equilibrium last published, this sequence
         self.logf = None
 
@@ -167,17 +195,30 @@ class GripNode(Node):
         self.create_subscription(PoseStamped, self.p('grip_target_topic'), self._traw_cb,
                                  10, callback_group=cb)
         self.create_timer(0.2, self._update_target, callback_group=cb)
+        self._hand_seen = False
+        self._hand = None                # (finger width m, monotonic) from franka_gripper
+        self._mode = None                # robot_mode of the last robot state
+        self._gap_max = 0.0              # largest published-equilibrium-to-arm gap since relax
+        self.create_subscription(JointState, '/franka_gripper/joint_states', self._hand_cb, 1,
+                                 callback_group=cb)
         imp = self.p('impedance_controller')
         self.get_params_cli = self.create_client(GetParameters, f'/{imp}/get_parameters',
                                                  callback_group=cb)
+        self.set_params_cli = self.create_client(
+            SetParametersAtomically, f'/{imp}/set_parameters_atomically', callback_group=cb)
         self.move_ac = ActionClient(self, Move, '/franka_gripper/move', callback_group=cb)
         self.grasp_ac = ActionClient(self, Grasp, '/franka_gripper/grasp', callback_group=cb)
         self.create_service(Trigger, '~/grip', self._grip_srv, callback_group=cb)
         self.create_service(Trigger, '~/place', self._place_srv, callback_group=cb)
         self.create_service(Trigger, '~/place_at_target', self._place_at_srv, callback_group=cb)
         self.create_service(Trigger, '~/stop', self._stop_srv, callback_group=cb)
+        self.create_service(Trigger, '~/grasp_peg', self._grasp_peg_srv, callback_group=cb)
+        self.create_service(Trigger, '~/insert', self._insert_srv, callback_group=cb)
+        self.create_service(Trigger, '~/extract', self._extract_srv, callback_group=cb)
+        self.create_service(Trigger, '~/release_peg', self._release_peg_srv, callback_group=cb)
         self.report('idle', '', 'ready')
-        self.get_logger().info('grip_node ready: ~/grip, ~/place, ~/stop')
+        self.get_logger().info('grip_node ready: ~/grip, ~/place, ~/place_at_target, '
+                               '~/grasp_peg, ~/insert, ~/extract, ~/release_peg, ~/stop')
 
     # ------------------------------------------------------------ inputs
 
@@ -189,9 +230,27 @@ class GripNode(Node):
         f = m.o_f_ext_hat_k.wrench.force
         now = time.monotonic()
         with self._lock:
+            self._mode = m.robot_mode
             self._state = (ee, np.array([f.x, f.y, f.z]),
                            list(m.measured_joint_state.position), now)
             self._ee_hist.append((now, ee[0], ee[1]))
+
+    def _hand_cb(self, m):
+        """Once, at startup: a Hand already closed at the peg's width may hold
+        the peg (grip_node restarted) - INSERT, EXTRACT and GRIP refuse until
+        RELEASE PEG or GRASP PEG settles it."""
+        if len(m.position) < 2:
+            return
+        width = abs(m.position[0]) + abs(m.position[1])
+        self._hand = (width, time.monotonic())
+        if self._hand_seen:
+            return
+        self._hand_seen = True
+        if (not self.peg and not self.holding
+                and abs(width - self.p('insert_peg_diameter_m')) < 0.003):
+            self.peg_unknown = True
+            self.get_logger().warn(self.PEG_UNKNOWN)
+            self.report('idle', '', self.PEG_UNKNOWN, DiagnosticStatus.WARN)
 
     def _raw_cb(self, m):
         now = time.monotonic()
@@ -238,6 +297,30 @@ class GripNode(Node):
         with self._report_lock:
             self._publish_status(*self._last_status)
 
+    def check_mode(self):
+        """Refuse to go on once the robot left MOVE (a reflex, the user stop):
+        the controller is no longer driving, whatever this node publishes."""
+        mode = self._mode
+        if mode is not None and mode != core.MODE_MOVE:
+            raise Failed(f'the robot left MOVE ({core.ROBOT_MODES.get(mode, mode)}) - a reflex '
+                         'or the user stop; RECOVER, then start again')
+
+    def hand_width(self, max_age_s=1.0):
+        """The Hand's finger width (m) if franka_gripper reported it lately."""
+        h = self._hand
+        return h[0] if h is not None and time.monotonic() - h[1] < max_age_s else None
+
+    def hand_width_after(self, t, wait_s=0.5):
+        """The first width franka_gripper reports after monotonic time t
+        (None if it reports nothing within wait_s)."""
+        t_end = time.monotonic() + wait_s
+        while time.monotonic() < t_end:
+            h = self._hand
+            if h is not None and h[1] > t:
+                return h[0]
+            time.sleep(0.02)
+        return None
+
     def state(self):
         with self._lock:
             s = self._state
@@ -259,6 +342,9 @@ class GripNode(Node):
         msg = DiagnosticStatus(name='grip_node', level=level, message=reason)
         msg.values = [KeyValue(key='state', value=state), KeyValue(key='step', value=step),
                       KeyValue(key='holding', value='true' if self.holding else 'false'),
+                      KeyValue(key='peg', value='unknown' if self.peg_unknown
+                               else 'true' if self.peg else 'false'),
+                      KeyValue(key='inserted', value='true' if self.inserted else 'false'),
                       KeyValue(key='reason', value=reason)]
         tgt = getattr(self, 'target', None)
         if tgt is not None:
@@ -276,6 +362,10 @@ class GripNode(Node):
          m.pose.orientation.w) = G.R2q(pose[1])
         self.eq_pub.publish(m)
         self.last_eq = pose
+        with self._lock:
+            s = self._state
+        if s is not None:                   # how far the controller may still have to slew
+            self._gap_max = max(self._gap_max, float(np.linalg.norm(pose[0] - s[0][0])))
 
     def trace(self, rec):
         if self.logf is not None:
@@ -307,9 +397,21 @@ class GripNode(Node):
     def _place_at_srv(self, _req, res):
         return self._run(res, 'place at B', self.place_at_target)
 
+    def _grasp_peg_srv(self, _req, res):
+        return self._run(res, 'grasp peg', self.grasp_peg)
+
+    def _insert_srv(self, _req, res):
+        return self._run(res, 'insert', self.insert)
+
+    def _extract_srv(self, _req, res):
+        return self._run(res, 'extract', self.extract)
+
+    def _release_peg_srv(self, _req, res):
+        return self._run(res, 'release peg', self.release_peg)
+
     def _run(self, res, name, fn):
         if not self._busy.acquire(blocking=False):
-            res.success, res.message = False, 'a grip or place is already running'
+            res.success, res.message = False, 'grip_node is already running a sequence'
             return res
         try:
             # A STOP NOW that overtook this request (a separate service, no
@@ -361,6 +463,8 @@ class GripNode(Node):
     def grip(self):
         if self.holding:
             raise Failed('already holding a cube - PLACE it first')
+        if self.peg or self.peg_unknown:
+            raise Failed('holding the peg (or maybe: see the status) - RELEASE PEG first')
         cube, margin = self.p('grip_cube_m'), self.p('grip_open_margin_m')
         why = G.cube_problem(cube, margin)
         if why:
@@ -493,6 +597,432 @@ class GripNode(Node):
         return (f'placed the cube in slot {slot} of target B (B at {tgt[0][0]*1000:.0f}, '
                 f'{tgt[0][1]*1000:.0f} mm) and backed off above it')
 
+    # ------------------------------------------------------------ peg-in-hole
+
+    PEG_UNKNOWN = ('grip_node started with the Hand closed at the peg\'s width: it may hold the '
+                   'peg, maybe in the block - RELEASE PEG (hold the peg), or GRASP PEG again')
+
+    def grasp_peg(self):
+        """Close the Hand on the peg the operator holds between the open fingers."""
+        if self.holding:
+            raise Failed('holding a cube - PLACE it first')
+        if self.inserted:
+            raise Failed('the peg is in the block - EXTRACT it (or RELEASE PEG) first')
+        d = self.p('insert_peg_diameter_m')
+        # From here the Hand may close on the peg whatever happens (a STOP
+        # leaves the grasp where it got to): assume it holds, as GRIP does,
+        # so RELEASE PEG stays the way out.
+        self.peg, self.peg_unknown = True, False
+        try:
+            self.step('grasp', lambda: self.hand_grasp(d, self.p('insert_grasp_force_n')))
+        except (Failed, Stopped):
+            # The fingers say whether they hold it; without them, a refused
+            # grasp means nothing between them, a stopped one may.
+            w = self.hand_width_after(time.monotonic())
+            self.peg = (abs(w - d) < 0.003) if w is not None else not isinstance(
+                sys.exc_info()[1], Failed)
+            raise
+        w = self.hand_width_after(time.monotonic())
+        if w is not None and abs(w - d) >= 0.003:
+            self.peg = False
+            raise Failed(f'the Hand closed at {w*1000:.1f} mm, not on the {d*1000:.0f} mm peg')
+        self.inserted = self.peg_in_block_now()
+        return f'grasped the {d*1000:.0f} mm peg' + (
+            ' - it is in the block: EXTRACT it' if self.inserted else '')
+
+    def release_peg(self):
+        """Open the Hand, the spring relaxed first. A peg released in the block
+        stays there."""
+        if self.holding:
+            raise Failed('holding a cube, not the peg - PLACE it')
+        self.relax()
+        self.step('open', lambda: self.hand_move(
+            self.p('insert_peg_diameter_m') + self.p('grip_open_margin_m')))
+        left = ' - the peg stays in the block' if self.inserted else ''
+        self.peg, self.peg_unknown, self.inserted = False, False, None
+        return 'opened the Hand' + left
+
+    def peg_in_block_now(self):
+        """Is the held peg's tip at or below the block's top, over the block?
+        Then it may be in a hole: (top, axis, R, T_tcp_ee) of the nearest one,
+        for EXTRACT. Asked after GRASP PEG and before every INSERT - so a lost
+        state (a restart, a RELEASE and re-grasp) cannot start an approach
+        with the peg in a hole."""
+        if self.target is None:
+            return None
+        try:
+            t_tcp_ee = self.tool_offset()
+        except Failed:
+            return None
+        with self._lock:
+            s = self._state
+        if s is None:
+            return None
+        tcp = G.compose(s[0], G.inverse(t_tcp_ee))
+        tip = tcp[0] + tcp[1][:, 2] * self.p('insert_grip_from_tip_m')
+        R = G.surface_frame(self.target[1], 'level')
+        holes = self.p('insert_holes_marker_m')
+        best = None
+        for k in range(len(holes) // 3):
+            top = self.target[0] + R @ np.array(holes[3 * k:3 * k + 3], dtype=float)
+            axis = -R[:, 2]
+            r = tip - top
+            d = float(r @ axis)
+            lat = float(np.linalg.norm(r - axis * d))
+            if d > -self.p('insert_top_tol_m') and lat < 0.06 and (best is None or lat < best[0]):
+                best = (lat, top, axis)
+        if best is None:
+            return None
+        return best[1], best[2], IL.tool_rotation(best[2], tcp[1]), t_tcp_ee
+
+    def insert_params(self):
+        return IL.InsertParams(**{f: self.p(f'insert_{f}')
+                                  for f in IL.InsertParams.__dataclass_fields__})
+
+    def hole_in_base(self):
+        """(top, axis, i) of the selected hole: the block's marker (the target
+        marker, seen with the arm still), LEVELLED whatever grip_surface_normal
+        says (the PnP normal is 2-5 deg off; a 0.5 mm hole allows ~1 deg), and
+        the kit's marker -> hole offset."""
+        tgt = self.target
+        if tgt is None:
+            raise Failed('the hole block has not been seen - bring its marker into view '
+                         '(launch with target_marker_id:=3)')
+        age = time.time() - tgt[2]
+        if age > self.p('insert_target_max_age_s'):
+            raise Failed(f'the hole block was last seen {age:.0f} s ago - bring it into view')
+        if G.target_tilt_deg(tgt[1]) > self.p('grip_target_max_tilt_deg'):
+            raise Failed('the hole block leans - it must lie flat on the table')
+        R = G.surface_frame(tgt[1], 'level')
+        holes = self.p('insert_holes_marker_m')
+        i = int(round(self.p('insert_hole')))
+        if not 1 <= i <= len(holes) // 3:
+            raise Failed(f'no hole {i} on the block')
+        off = np.array(holes[3 * i - 3:3 * i], dtype=float)
+        return tgt[0] + R @ off, -R[:, 2], i
+
+    def set_gains(self, kp, kr, zeta):
+        """Write the three gains in ONE atomic call (all or nothing)."""
+        def dbl_array(name, v):
+            return Parameter(name=name, value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE_ARRAY,
+                double_array_value=[float(x) for x in v]))
+        req = SetParametersAtomically.Request(parameters=[
+            dbl_array('k_pos_tool', kp), dbl_array('k_rot_tool', kr),
+            Parameter(name='damping_ratio', value=ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE, double_value=float(zeta)))])
+        if not self.set_params_cli.wait_for_service(timeout_sec=1.0):
+            raise Failed(f'{self.p("impedance_controller")} is not answering')
+        fut = self.set_params_cli.call_async(req)
+        t0 = time.monotonic()
+        while not fut.done() and time.monotonic() - t0 < 2.0:
+            time.sleep(0.01)
+        r = fut.result() if fut.done() else None
+        if r is None or not r.result.successful:
+            raise Failed('the controller refused the gains: '
+                         + (r.result.reason if r is not None else 'no answer'))
+        self.k_pos_axes, self.k_rot_axes = np.array(kp, float), np.array(kr, float)
+
+    def peg_approach(self, top, axis, R, L, prm, depth, t_tcp_ee):
+        """The approach pose, after checking every equilibrium the run may
+        command against the floor and the box: the approach, the deepest
+        (the top touched up to top_tol deeper, the hole, the overshoot, the
+        lead) and the search's widest (spiral + its lead) - so the block too
+        low is refused BEFORE anything moves."""
+        approach = (top - axis * (prm.approach_m + L), R)
+        a, u, v = IL.hole_frame(axis)
+        deep = prm.top_tol_m + depth + prm.overshoot_m + prm.lead_m
+        wide = prm.spiral_radius_m + prm.search_lead_max_m
+        poses = [('approach', approach), ('deepest', (top + a * (deep - L), R))]
+        poses += [('search', (top + a * (prm.top_tol_m + prm.lead_m - L) + w * wide, R))
+                  for w in (u, -u, v, -v)]
+        for name, pose in poses:
+            try:
+                self.check_target(name, G.compose(pose, t_tcp_ee))
+            except Failed as e:
+                floor = self.p('tracking_z_floor_m')
+                low = float(top[2]) + floor - float(G.compose(poses[1][1], t_tcp_ee)[0][2])
+                raise Failed(f'{e}' + (f' - raise the block: its top must be at least '
+                                       f'{low*1000:.0f} mm (base z) for the insertion'
+                                       if name == 'deepest' else '')) from None
+        return approach
+
+    def insert(self):
+        if self.peg_unknown:
+            raise Failed(self.PEG_UNKNOWN)
+        if not self.peg:
+            raise Failed('GRASP PEG first')
+        if self.inserted:
+            raise Failed('the peg is in the block - EXTRACT it first')
+        w = self.hand_width()
+        if w is not None and abs(w - self.p('insert_peg_diameter_m')) >= 0.003:
+            raise Failed(f'the Hand is at {w*1000:.1f} mm, not on the peg - GRASP PEG again')
+        self.check_controller()
+        snapshot = self.operator_gains()
+        top, axis, i = self.hole_in_base()
+        here = self.peg_in_block_now()
+        if here is not None:
+            self.inserted = here
+            raise Failed('the peg tip is at the block\'s top or below it - EXTRACT it first')
+        prm = self.insert_params()
+        L, depth = self.p('insert_grip_from_tip_m'), self.p('insert_hole_depth_m')
+        t_tcp_ee = self.tool_offset()
+        tcp_now = G.compose(self.state()[0], G.inverse(t_tcp_ee))
+        # Yaw: the camera's side of the hand (tool +X) toward the block's
+        # marker, so the close-up sighting at the approach sees it beside the
+        # peg (any yaw suits a round peg).
+        R = IL.tool_rotation_facing(axis, tcp_now[1], self.target[0] - top)
+        approach = self.peg_approach(top, axis, R, L, prm, depth, t_tcp_ee)
+        # Up, across, down - never a diagonal with the peg low (as PLACE AT B).
+        rise, across, _ = G.carry_path(tcp_now, approach, self.p('grip_carry_clearance_m'))
+        for name, pose in (('rise', rise), ('carry', across)):
+            self.check_target(name, G.compose(pose, t_tcp_ee))
+        self.trace({'rec': 'plan', 'hole': i, 'top': top, 'axis': axis, 'R': R,
+                    'approach': approach, 'insert_params': prm.__dict__})
+        self.peg_ctx = (top, axis, R, L, t_tcp_ee)
+        self._machine = None
+        try:
+            # The approach at the operator's gains (stiffer: it settles tighter
+            # against friction); the soft insert gains only from the approach on,
+            # switched with the arm still and the spring relaxed.
+            travel = self.p('grip_travel_mps')
+            self.step('rise', lambda: self.move_to(rise, t_tcp_ee, travel, contact='hold'))
+            self.step('carry', lambda: self.move_to(across, t_tcp_ee, travel, contact='hold'))
+            # Settle tight: a start 3 mm off the axis or 3 deg tilted (the
+            # usual tolerances) jams the 0.2 / 0.1 mm holes.
+            self.step('approach', lambda: self.move_to(
+                approach, t_tcp_ee, travel, contact='hold',
+                tol_m=self.p('insert_approach_tol_m'), tol_deg=self.p('insert_approach_tol_deg'),
+                settle_s=self.p('insert_approach_settle_s')))
+            top, axis, R = self.refine_hole(top, axis, R, approach, L, prm, depth, t_tcp_ee)
+            self.peg_ctx = (top, axis, R, L, t_tcp_ee)
+            self.relax()
+            self.set_insert_gains()
+            self._machine = IL.Inserter(top, axis, depth, prm)
+            out = self.run_peg('descend', self._machine, axis, R, L, t_tcp_ee)
+        except BaseException as e:
+            self.finish_peg(snapshot, e)
+            raise
+        warn = self.finish_peg(snapshot)
+        if out.outcome in (IL.SEATED, IL.SEATED_NO_FORCE):
+            return f'hole {i}: {out.outcome} ({out.note})' + (f' - {warn}' if warn else '')
+        raise Failed(f'hole {i}: {out.outcome} - {out.note}; relaxed where the arm is, the Hand '
+                     'stays closed' + (' - the peg is at the block: EXTRACT it'
+                                       if self.inserted else '') + (f' - {warn}' if warn else ''))
+
+    def extract(self):
+        if self.peg_unknown:
+            raise Failed(self.PEG_UNKNOWN)
+        if not self.inserted:
+            raise Failed('no peg in the block (INSERT first)')
+        top, axis, R, t_tcp_ee = self.inserted
+        L = self.p('insert_grip_from_tip_m')
+        self.check_controller()
+        snapshot = self.operator_gains()
+        self.peg_ctx = (top, axis, R, L, t_tcp_ee)
+        self._machine = None
+        try:
+            self.set_insert_gains()
+            out = self.run_peg('extract', IL.Extractor(top, axis, self.insert_params()),
+                               axis, R, L, t_tcp_ee)
+        except BaseException as e:
+            self.finish_peg(snapshot, e)
+            raise
+        warn = self.finish_peg(snapshot)
+        if out.outcome != 'out':
+            raise Failed(f'extract: {out.outcome} - {out.note}; relaxed where the arm is'
+                         + (f' - {warn}' if warn else ''))
+        return 'pulled the peg out to the approach height' + (f' - {warn}' if warn else '')
+
+    def operator_gains(self):
+        """The gains to put back after a run: the operator's in force now -
+        or, if an earlier run could not restore them, the ones it owed."""
+        if self.pending_gains is not None:
+            return self.pending_gains
+        return (self.k_pos_axes.copy(), self.k_rot_axes.copy(), self.zeta)
+
+    def set_insert_gains(self):
+        self.insert_gains_on = True        # from the request on: the restore is owed
+        self.set_gains(self.p('insert_k_pos_tool'), self.p('insert_k_rot_tool'),
+                       self.p('insert_damping_ratio'))
+
+    def finish_peg(self, snapshot, err=None):
+        """Every INSERT/EXTRACT end, in this order: relax the spring where the
+        arm is, note whether the peg is at the block, THEN put the operator's
+        gains back (if the insert gains went out) - never a stiffer spring on
+        a loaded equilibrium. Returns a warning (normal end) or raises a
+        combined one (an exception end) if the gains could not go back."""
+        self.relax()
+        self.mark_peg_in_block()
+        if not self.insert_gains_on:
+            return ''
+        try:
+            self.set_gains(*snapshot)
+            self.insert_gains_on, self.pending_gains = False, None
+            self.trace({'rec': 'gains_restored'})
+            return ''
+        except Failed as g:
+            self.pending_gains = snapshot           # the next run puts these back
+            self.trace({'rec': 'gains_NOT_restored', 'why': str(g)})
+            self.get_logger().error(f'the insert gains are STILL IN FORCE: {g}')
+            warn = (f'THE INSERT GAINS ARE STILL IN FORCE ({g}): APPLY GAINS before anything '
+                    'else')
+            if err is None:
+                return warn
+            why = (str(err) if isinstance(err, Failed) else 'stopped' if isinstance(err, Stopped)
+                   else repr(err))
+            raise Failed(f'{why} - AND {warn}') from None
+
+    def relax(self):
+        """Publish the equilibrium at the measured EE (the last one seen if the
+        state is stale) and wait for the controller's slew to get there."""
+        with self._lock:
+            s = self._state
+        if s is None:
+            return
+        ee = s[0]
+        # The controller slews its OWN equilibrium toward each one published,
+        # so it may still be as far from the arm as any equilibrium published
+        # lately - not only the last (which a run ends AT the tip): wait on
+        # the largest gap since the last relax, at the slew in force now.
+        dist = max(self._gap_max, float(np.linalg.norm(self.last_eq[0] - ee[0]))
+                   if self.last_eq is not None else 0.0)
+        self.publish(ee)
+        slew = max(self.read_slew(), 0.002)
+        wait = min(15.0, 0.1 + 1.2 * dist / slew)
+        time.sleep(wait)
+        self._gap_max = 0.0
+        self.trace({'rec': 'relaxed', 'from_mm': dist * 1000, 'slew_mps': slew, 'wait_s': wait})
+
+    def read_slew(self):
+        """setpoint_slew_mps in force now (the speed slider may have moved it);
+        the last value read if the controller does not answer within 0.5 s."""
+        try:
+            if self.get_params_cli.wait_for_service(timeout_sec=0.2):
+                fut = self.get_params_cli.call_async(
+                    GetParameters.Request(names=['setpoint_slew_mps']))
+                t0 = time.monotonic()
+                while not fut.done() and time.monotonic() - t0 < 0.5:
+                    time.sleep(0.01)
+                if fut.done() and fut.result() is not None and fut.result().values:
+                    self.slew_mps = fut.result().values[0].double_value or self.slew_mps
+        except Exception:                                   # noqa: BLE001
+            pass
+        return float(self.slew_mps)
+
+    def mark_peg_in_block(self):
+        """The peg is in the block whenever its tip ends below the top face -
+        a seat, a jam, a stop half-way: then EXTRACT, never another INSERT."""
+        ctx = getattr(self, 'peg_ctx', None)
+        with self._lock:
+            s = self._state
+        if ctx is None or s is None:
+            return
+        top, axis, R, L, t_tcp_ee = ctx
+        tcp = G.compose(s[0], G.inverse(t_tcp_ee))
+        d = float((tcp[0] + tcp[1][:, 2] * L - top) @ axis)
+        # From the top the Inserter touched (vision's is +-4 mm off), and
+        # anything within that tolerance of it counts as at the block: then
+        # EXTRACT lifts it straight up before anything else moves.
+        ref = getattr(self._machine, 'top_ref', 0.0) if self._machine is not None else 0.0
+        near = d - ref > -self.p('insert_top_tol_m')
+        self.inserted = (top, axis, R, t_tcp_ee) if near else None
+        self.trace({'rec': 'peg_in_block', 'depth_mm': d * 1000, 'top_ref_mm': ref * 1000,
+                    'in': self.inserted is not None})
+
+    def refine_hole(self, top, axis, R, approach, L, prm, depth, t_tcp_ee):
+        """Once at the approach, take the hole from a sighting made there (the
+        arm still, the block close): up to 2 s for one newer than the arrival.
+        The peg or the narrow field of view may hide it: then the first
+        sighting stands (logged). A correction over 15 mm means the two
+        sightings disagree (hand-eye scatter is ~8 mm): refuse."""
+        arrived = time.time()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 2.0:
+            if self._stop.is_set():
+                raise Stopped()
+            if self.target is not None and self.target[2] > arrived:
+                break
+            time.sleep(0.05)
+        else:
+            self.trace({'rec': 'refine', 'seen': False})
+            return top, axis, R
+        top2, axis2, _ = self.hole_in_base()
+        shift = float(np.linalg.norm(top2 - top))
+        self.trace({'rec': 'refine', 'seen': True, 'shift_mm': shift * 1000, 'top': top2})
+        if shift > 0.015:
+            raise Failed(f'the hole moved {shift*1000:.0f} mm between two sightings - '
+                         'is the block clamped?')
+        R2 = IL.tool_rotation_facing(axis2, R, self.target[0] - top2)
+        approach2 = self.peg_approach(top2, axis2, R2, L, prm, depth, t_tcp_ee)
+        if shift > self.p('insert_approach_tol_m'):
+            self.step('re-approach', lambda: self.move_to(
+                approach2, t_tcp_ee, self.p('grip_descend_mps'), contact='hold',
+                tol_m=self.p('insert_approach_tol_m'), tol_deg=self.p('insert_approach_tol_deg'),
+                settle_s=self.p('insert_approach_settle_s')))
+        return top2, axis2, R2
+
+    def force_zero(self, n=10):
+        """The force's zero: the mean of n states (~0.2 s), the arm still."""
+        fs = []
+        for _ in range(n):
+            if self._stop.is_set():
+                raise Stopped()
+            fs.append(self.state()[1])
+            time.sleep(1.0 / RATE_HZ)
+        return np.mean(fs, axis=0)
+
+    def run_peg(self, step, machine, axis, R, L, t_tcp_ee):
+        """Run an Inserter or Extractor on the peg tip at RATE_HZ until it ends.
+        It starts from rest: the approach's friction lead released (relax) and
+        the force zeroed over 0.2 s. The tip is L along the tool Z below the
+        TCP; the machine's equilibrium (for the tip) goes back through the TCP
+        to the controller's EE, clamped to the floor and the box like move_to."""
+        self.report('busy', step, f'{step}...')
+        self.trace({'rec': 'step', 'step': step})
+        self.relax()
+        f0 = self.force_zero()
+        ee0 = self.state()[0]
+        tcp0 = G.compose(ee0, G.inverse(t_tcp_ee))
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(tcp0[1][:, 2] @ axis)))))
+        self.trace({'rec': 'peg_start', 'tilt_deg': tilt, 'tip': tcp0[0] + tcp0[1][:, 2] * L,
+                    'f0': f0})
+        floor = self.p('tracking_z_floor_m')
+        box = (*self.p('tracking_box_x_m'), *self.p('tracking_box_y_m'),
+               self.p('tracking_box_z_max_m'))
+        dt = 1.0 / RATE_HZ
+        n = seen = 0
+        while True:
+            if self._stop.is_set():
+                raise Stopped()
+            ee, force, q, _ = self.state()
+            self.check_mode()
+            why = G.joint_problem(q, self.p('tracking_joint_lower'),
+                                  self.p('tracking_joint_upper'), self.p('grip_joint_margin_rad'))
+            if why:
+                raise Failed(why)
+            tcp = G.compose(ee, G.inverse(t_tcp_ee))
+            tip = tcp[0] + tcp[1][:, 2] * L
+            dF = force - f0
+            cmd = machine.update(time.monotonic(), tip, dF)
+            tcp_eq = G.clamp_to_limits(cmd.eq - axis * L, floor, box)
+            self.publish(G.compose((tcp_eq, R), t_tcp_ee))
+            if n % 5 == 0 or cmd.outcome:
+                axial, lateral = IL.axial_lateral(dF, axis)
+                self.trace({'rec': 'peg', 'phase': cmd.phase, 'tip': tip, 'eq': cmd.eq,
+                            'axial_n': axial, 'lateral_n': lateral})
+            events = getattr(machine, 'events', [])
+            for ev in events[seen:]:
+                self.trace({'rec': 'event', 'what': ev[0], 'note': ev[1]})
+                if ev[0] in ('contact', 'drop-in'):
+                    self.report('busy', ev[0], ev[1])
+            seen = len(events)
+            if cmd.outcome:
+                self.trace({'rec': 'outcome', 'outcome': cmd.outcome, 'note': cmd.note})
+                return cmd
+            n += 1
+            time.sleep(dt)
+
     def step(self, name, fn):
         if self._stop.is_set():
             raise Stopped()
@@ -507,14 +1037,17 @@ class GripNode(Node):
         stiffness, which the friction integrator is scaled by."""
         if not self.get_params_cli.wait_for_service(timeout_sec=1.0):
             raise Failed(f'{self.p("impedance_controller")} is not answering - HOLD first')
-        req = GetParameters.Request(names=['float_mode', 'k_pos_tool', 'k_rot_tool'])
+        req = GetParameters.Request(names=['float_mode', 'k_pos_tool', 'k_rot_tool',
+                                           'damping_ratio', 'setpoint_slew_mps'])
         fut = self.get_params_cli.call_async(req)
         t0 = time.monotonic()
         while not fut.done() and time.monotonic() - t0 < 2.0:
             time.sleep(0.01)
-        if not fut.done() or fut.result() is None or len(fut.result().values) != 3:
+        if not fut.done() or fut.result() is None or len(fut.result().values) != 5:
             raise Failed('could not read the impedance controller parameters')
-        floating, kp, kr = fut.result().values
+        floating, kp, kr, zeta, slew = fut.result().values
+        self.zeta = zeta.double_value
+        self.slew_mps = slew.double_value or 0.05
         if floating.bool_value:
             raise Failed('the controller is floating - press HOLD first')
         self.k_pos_axes = np.array(list(kp.double_array_value), dtype=float)
@@ -576,10 +1109,11 @@ class GripNode(Node):
         if why:
             raise Failed(f'the {name} pose {why}')
 
-    def move_to(self, tcp_target, t_tcp_ee, speed, contact=None):
+    def move_to(self, tcp_target, t_tcp_ee, speed, contact=None, tol_m=None, tol_deg=None,
+                settle_s=None):
         """Glide the equilibrium to tcp_target, then settle on it with a
         friction integrator (like TRACK's lead, rotation included) until
-        within grip_tol_m / grip_tol_deg.
+        within grip_tol_m / grip_tol_deg (or tol_m / tol_deg).
 
         contact, judged as |F_ext - F_ext at the start| so a held cube's
         weight or a model bias is not contact: None; 'hold' (fail above
@@ -597,7 +1131,9 @@ class GripNode(Node):
         lead_cap = LEAD_FORCE_MAX_N / kp           # per tool axis: 15 N whatever its k
         rot_cap = LEAD_TORQUE_MAX_NM / kr
         lead, rot_lead = np.zeros(3), np.zeros(3)
-        tol, tol_rad = self.p('grip_tol_m'), math.radians(self.p('grip_tol_deg'))
+        tol = self.p('grip_tol_m') if tol_m is None else tol_m
+        tol_deg = self.p('grip_tol_deg') if tol_deg is None else tol_deg
+        tol_rad = math.radians(tol_deg)
         floor = self.p('tracking_z_floor_m')
         box = (*self.p('tracking_box_x_m'), *self.p('tracking_box_y_m'),
                self.p('tracking_box_z_max_m'))
@@ -610,6 +1146,7 @@ class GripNode(Node):
             if self._stop.is_set():
                 raise Stopped()
             ee, force, q, _ = self.state()
+            self.check_mode()
             why = G.joint_problem(q, self.p('tracking_joint_lower'),
                                   self.p('tracking_joint_upper'),
                                   self.p('grip_joint_margin_rad'))
@@ -644,14 +1181,15 @@ class GripNode(Node):
                     rot_lead = R @ np.clip(R.T @ (rot_lead + rerr * self.p('grip_ki') * dt),
                                            -rot_cap, rot_cap)
                 turn = math.degrees(float(np.linalg.norm(rerr)))
-                if np.linalg.norm(err) < tol and turn < self.p('grip_tol_deg'):
+                if np.linalg.norm(err) < tol and turn < tol_deg:
                     self.trace({'rec': 'arrived', 'err_mm': float(np.linalg.norm(err)) * 1000,
                                 'turn_deg': turn, 'lead_mm': float(np.linalg.norm(lead)) * 1000,
                                 'rot_lead_deg': math.degrees(float(np.linalg.norm(rot_lead)))})
                     return
-                if elapsed > dur + self.p('grip_settle_s'):
+                settle = self.p('grip_settle_s') if settle_s is None else settle_s
+                if elapsed > dur + settle:
                     raise Failed(f'did not settle: {np.linalg.norm(err)*1000:.1f} mm / '
-                                 f'{turn:.1f} deg off after {self.p("grip_settle_s"):g} s - '
+                                 f'{turn:.1f} deg off after {settle:g} s - '
                                  'stiffer gains, or check for contact')
             # The lead may push past a limit its unleaded target respected.
             self.publish((G.clamp_to_limits(goal[0] + lead, floor, box),
@@ -697,8 +1235,9 @@ class GripNode(Node):
     def hand_move(self, width):
         self._action(self.move_ac, Move.Goal(width=float(width), speed=0.1), 'move', 10.0)
 
-    def hand_grasp(self, width):
-        goal = Grasp.Goal(width=float(width), speed=0.05, force=float(self.p('grip_force_n')))
+    def hand_grasp(self, width, force_n=None):
+        force_n = self.p('grip_force_n') if force_n is None else force_n
+        goal = Grasp.Goal(width=float(width), speed=0.05, force=float(force_n))
         goal.epsilon.inner = goal.epsilon.outer = float(self.p('grip_epsilon_m'))
         self._action(self.grasp_ac, goal, 'grasp', 10.0)
 

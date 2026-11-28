@@ -44,6 +44,8 @@ TEXT = {
     'float': 'FLOAT', 'hold': 'HOLD', 'setpoint_minus': 'SETPOINT  −',
     'setpoint_plus': 'SETPOINT  +', 'hold_here': 'hold HERE', 'track': 'TRACK',
     'track_fast': 'FAST', 'grip': 'GRIP', 'place': 'PLACE', 'place_b': 'PLACE AT B',
+    'grasp_peg': 'GRASP PEG', 'insert': 'INSERT', 'extract': 'EXTRACT',
+    'release_peg': 'RELEASE PEG',
     'release': 'RELEASE  →  arm controller', 'apply_gains': 'APPLY GAINS',
     'recover': 'RECOVER', 'stop_now': 'STOP NOW', 'pause': 'PAUSE',
     'stop_after': 'stop after\ncurrent move',
@@ -805,6 +807,20 @@ class MainWindow(QMainWindow):
         self.grip_state = lab('', 'caption', wrap=True)
         r.addWidget(self.grip_state, 3)
         self.tq_sec.v.addLayout(r)
+        r = QHBoxLayout()
+        r.setSpacing(8)
+        r.addWidget(self._btn('grasp_peg', height=36), 1)
+        r.addWidget(self._btn('insert', height=36), 2)
+        r.addWidget(lab('hole', 'caption'))
+        self.insert_hole = self._combo(
+            [f'{i + 1}: {c} mm' for i, c in enumerate(C.INSERT_HOLES)], '1: 0.5 mm',
+            lambda t: self.b.set_param('insert_hole', int(t.split(':')[0])), 100)
+        self.insert_hole.setToolTip('the hole block\'s hole (nominal clearance); launch with '
+                                    'target_marker_id:=3 so the block is the target')
+        r.addWidget(self.insert_hole)
+        r.addWidget(self._btn('extract', height=36), 1)
+        r.addWidget(self._btn('release_peg', height=36), 1)
+        self.tq_sec.v.addLayout(r)
 
         gh = QHBoxLayout()
         gh.addWidget(lab('GAIN PRESET  ·  soft → stiff  ·  free space only', 'section'))
@@ -1514,6 +1530,8 @@ class MainWindow(QMainWindow):
                 text = f'GRIP  {s.grip_cube_mm:.0f} mm cube'
             elif name == 'place_b':
                 text = f'PLACE AT B  →  slot {self.b_slot.currentText()}'
+            elif name == 'insert':
+                text = f'INSERT  →  hole {self.insert_hole.currentText()}'
             elif name == 'track_fast':
                 fast = logic.speed_torque(self.st.track_fast_pct, self.st, True)
                 text = (('▲ FAST ON  ' if s.track_fast else 'FAST  ')
@@ -1570,11 +1588,15 @@ class MainWindow(QMainWindow):
         elif g.get('state') == 'busy':
             text = f'{g.get("step", "")}...'
         else:
-            text = (('holding a cube  ·  ' if g.get('holding') == 'true' else '')
+            peg = {'true': 'holding the peg  ·  ', 'unknown': 'peg: UNKNOWN  ·  '}.get(
+                g.get('peg'), '')
+            if g.get('inserted') == 'true':
+                peg = 'peg in the block  ·  '
+            text = (('holding a cube  ·  ' if g.get('holding') == 'true' else '') + peg
                     + (g.get('reason') or g.get('message') or ''))
         if s.grip_node_up:
-            text += ('  ·  B never seen' if s.grip_target_age is None else
-                     f'  ·  B at ({g.get("target_xy_mm", "?")}) mm, seen '
+            text += ('  ·  target never seen' if s.grip_target_age is None else
+                     f'  ·  target at ({g.get("target_xy_mm", "?")}) mm, seen '
                      f'{s.grip_target_age:.0f} s ago')
         set_text(self.grip_state, text)
 

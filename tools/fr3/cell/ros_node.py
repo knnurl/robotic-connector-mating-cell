@@ -223,6 +223,9 @@ class CellNodeBase(Node):
         self.place_cli = self.create_client(Trigger, PLACE_SRV)
         self.place_at_cli = self.create_client(Trigger, PLACE_AT_SRV)
         self.grip_stop_cli = self.create_client(Trigger, GRIP_STOP_SRV)
+        self.peg_cli = {n: self.create_client(Trigger, srv) for n, srv in (
+            ('grasp_peg', core.GRASP_PEG_SRV), ('insert', core.INSERT_SRV),
+            ('extract', core.EXTRACT_SRV), ('release_peg', core.RELEASE_PEG_SRV))}
         self.grip_params_cli = self.create_client(SetParametersAtomically, GRIP_PARAMS_SRV)
         self.vision_params_cli = self.create_client(SetParameters, VISION_PARAMS_SRV)
         self._grip_status = None   # (fields, monotonic stamp)

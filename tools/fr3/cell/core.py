@@ -157,6 +157,14 @@ GRIP_STOP_SRV = f'/{GRIP_NODE}/stop'
 GRIP_PARAMS_SRV = f'/{GRIP_NODE}/set_parameters_atomically'
 GRIP_STATUS_TOPIC = f'/{GRIP_NODE}/status'
 GRIP_CALL_TIMEOUT_S = 180.0
+# Peg-in-hole on grip_node (INSERTION_PLAN.md): GRASP PEG, INSERT (approach,
+# descend at 5 mm/s, spiral search, seat: up to ~2 min), EXTRACT, RELEASE PEG.
+GRASP_PEG_SRV = f'/{GRIP_NODE}/grasp_peg'
+INSERT_SRV = f'/{GRIP_NODE}/insert'
+EXTRACT_SRV = f'/{GRIP_NODE}/extract'
+RELEASE_PEG_SRV = f'/{GRIP_NODE}/release_peg'
+INSERT_CALL_TIMEOUT_S = 240.0
+from choices import INSERT_HOLES  # noqa: E402,F401  the kit's holes, for the panel's messages
 # The vision node (cam_pub or vision_standalone, both ArucoPosePublisher).
 # vision_standalone records its own frames while record_dir is set; the
 # panel's REC button sets it beside the bag (PERCEPTION_PLAN Phase 0).

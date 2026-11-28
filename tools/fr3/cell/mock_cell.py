@@ -20,7 +20,9 @@ itself if started anywhere else, so it cannot meet the real cell.
 
 Faults - a std_msgs/String on /mock_cell/fault (the GUI's MOCK panel sends
 these): reflex, driver_down, vision_stale, marker_lost, pose_jump, rt_dip,
-user_stop, push, moveit_down, clear.
+user_stop, push, moveit_down, hole_offset / hole_far (the peg-hole block's
+real hole 5.5 / 14 mm off what vision sees), hole_short (blocked 10 mm in),
+no_peg (the next grasp closes on nothing), shove (12 N sideways), clear.
 """
 
 import isolate
@@ -37,7 +39,7 @@ import yaml  # noqa: E402
 from controller_manager_msgs.msg import ControllerState  # noqa: E402
 from controller_manager_msgs.srv import ListControllers, SwitchController  # noqa: E402
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue  # noqa: E402
-from franka_msgs.action import ErrorRecovery  # noqa: E402
+from franka_msgs.action import ErrorRecovery, Grasp, Move  # noqa: E402
 from franka_msgs.msg import FrankaRobotState  # noqa: E402
 from franka_msgs.srv import SetForceTorqueCollisionBehavior, SetLoad  # noqa: E402
 from geometry_msgs.msg import PoseStamped, TransformStamped  # noqa: E402
@@ -56,6 +58,8 @@ from sensor_msgs.msg import Image, JointState  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 from std_srvs.srv import Trigger  # noqa: E402
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster  # noqa: E402
+
+from peg_hole_model import PegHole  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 ARM, IMP = 'fr3_arm_controller', 'cartesian_impedance_stroke_controller'
@@ -82,6 +86,20 @@ def homog(pos, quat_xyzw):
 
 
 T_TCP_CAM = homog(CALIB['xyz'], CALIB['quat_xyzw'])
+# The peg-in-hole kit, as grip_node gets it (fr3_params.yaml insert_*): the
+# holes' top centres in the block marker's frame, their depth, where the Hand
+# holds the peg; the nominal clearances are the CAD's (0.5 / 0.2 / 0.1 mm).
+_KIT = yaml.safe_load((HERE.parent / 'fr3_params.yaml').read_text())['/**']['ros__parameters']
+KIT_HOLES = tuple(tuple(_KIT['insert_holes_marker_m'][i:i + 3])
+                  for i in range(0, len(_KIT['insert_holes_marker_m']), 3))
+KIT_CLEARANCES = (0.0005, 0.0002, 0.0001)
+KIT_DEPTH = _KIT['insert_hole_depth_m']
+KIT_PEG_D = _KIT['insert_peg_diameter_m']
+KIT_GRIP_FROM_TIP = _KIT['insert_grip_from_tip_m']
+HOLE_OFFSET_FAULT = (0.0055, 0.0)   # 'hole_offset': 5.5 mm off what vision sees (a search)
+HOLE_FAR_FAULT = (0.014, 0.0)       # 'hole_far': beyond the search's reach + the approach's 3 mm
+HOLE_SHORT_DEPTH = 0.010            # 'hole_short': blocked 10 mm in (a JAM)
+MOCK_FRICTION_N = 3.0               # the peg's contact model: the arm's breakaway, moderate
 
 
 def pose_msg(m, frame, stamp):
@@ -137,6 +155,20 @@ class World:
                                 @ np.column_stack([x, np.cross(z, x), z]))
         t_cam_marker[:3, 3] = [0.028, -0.019, 0.27]
         self.marker = self.tcp @ T_TCP_CAM @ t_cam_marker
+        # The hole block (target marker, id 3 on the cell), flat on a box top
+        # at z 0.105, in view from the start pose: marker Z up, turned 25 deg
+        # about it (a frame-convention error would show as a miss).
+        self.block = homog([0.50, -0.05, 0.105],
+                           Rotation.from_euler('z', 25, degrees=True).as_quat())
+        self.holes = [PegHole(self.block[:3, :3] @ h + self.block[:3, 3], -self.block[:3, 2],
+                              c, KIT_DEPTH) for h, c in zip(KIT_HOLES, KIT_CLEARANCES)]
+        self.tcp_free = self.tcp.copy()      # where the equilibrium has slewed the TCP to
+        self.k_pos = np.array([150.0, 150.0, 800.0])
+        self.hand_width = 0.08
+        self.no_peg = False                  # 'no_peg': the next grasp closes on nothing
+        self.peg = False                     # the Hand closed on the peg
+        self.contact = np.zeros(3)
+        self.cur_hole = None                 # the hole the contact model last used
         self.controllers = {ARM: 'active', IMP: 'inactive',
                             'joint_state_broadcaster': 'active',
                             'franka_robot_state_broadcaster': 'active'}
@@ -174,9 +206,14 @@ class World:
             self.tcp[:3, 3] = start[:3, 3] + f * (goal[:3, 3] - start[:3, 3])
             if f >= 1.0:
                 self.traj = None
+            self.tcp_free, self.contact = self.tcp.copy(), np.zeros(3)
         elif (mode == 2 and self.controllers[IMP] == 'active' and not self.float_mode
               and self.eq is not None):
-            self.tcp = step_toward(self.tcp, self.eq, self.slew[0] * dt, self.slew[1] * dt)
+            self.tcp_free = step_toward(self.tcp_free, self.eq, self.slew[0] * dt,
+                                        self.slew[1] * dt)
+            self.tcp, self.contact = self.touch(self.tcp_free)
+        else:
+            self.tcp_free, self.contact = self.tcp.copy(), np.zeros(3)
         # Joints: a fixed linear map from the TCP displacement, plus the
         # in-plane turn on J7. Not kinematics - enough for limits and speeds.
         d = self.tcp[:3, 3] - self.tcp0[:3, 3]
@@ -185,6 +222,27 @@ class World:
                            0.0, -d[2] * 1.4, -yaw])
         self.dq = (q - self.q) / dt
         self.q = q
+
+    def touch(self, tcp_free):
+        """The peg against the block: the TCP where the block lets it be, and
+        the arm's force on the block (what the FR3's estimate reports)."""
+        if not self.peg:
+            return tcp_free, np.zeros(3)
+        z = tcp_free[:3, 2]
+        tip = tcp_free[:3, 3] + z * KIT_GRIP_FROM_TIP
+        lateral = [np.linalg.norm((tip - h.top) - h.a * float((tip - h.top) @ h.a))
+                   for h in self.holes]
+        i = int(np.argmin(lateral))
+        if lateral[i] > 0.05:                                   # off the block
+            self.cur_hole = None
+            return tcp_free, np.zeros(3)
+        if i != self.cur_hole:                                  # a fresh contact history
+            self.holes[i].free, self.holes[i].prev_d = None, -1.0
+            self.cur_hole = i
+        tip, force = self.holes[i].settle(tip, self.k_pos[0], self.k_pos[2], MOCK_FRICTION_N)
+        tcp = tcp_free.copy()
+        tcp[:3, 3] = tip - z * KIT_GRIP_FROM_TIP
+        return tcp, force
 
 
 class Arm(Node):
@@ -202,6 +260,7 @@ class Arm(Node):
         self.js_pub = self.create_publisher(JointState, '/joint_states', 1)
         self.pose_pub = self.create_publisher(PoseStamped, '/aruco/pose', 1)
         self.raw_pub = self.create_publisher(PoseStamped, '/aruco/pose_raw', 1)
+        self.target_raw_pub = self.create_publisher(PoseStamped, '/aruco/target_pose_raw', 1)
         # the object pose contract, source 'marker': the same messages
         self.obj_pose_pub = self.create_publisher(PoseStamped, '/object/pose', 1)
         self.obj_raw_pub = self.create_publisher(PoseStamped, '/object/pose_raw', 1)
@@ -234,6 +293,9 @@ class Arm(Node):
                 w.reflex = w.user_stop = False
                 w.errors.clear()
                 w.push[:] = 0.0
+                w.no_peg = False
+                for h in w.holes:
+                    h.c, h.depth = np.zeros(2), KIT_DEPTH
             elif f == 'reflex':
                 w.reflex = True
                 w.errors = {'cartesian_reflex'}
@@ -244,6 +306,16 @@ class Arm(Node):
                 w.traj = None
             elif f == 'push':
                 w.push[:] = [0.0, 3.0, -11.5]
+            elif f in ('hole_offset', 'hole_far'):
+                for h in w.holes:
+                    h.c = np.array(HOLE_OFFSET_FAULT if f == 'hole_offset' else HOLE_FAR_FAULT)
+            elif f == 'no_peg':
+                w.no_peg = True
+            elif f == 'shove':                       # a sideways knock: a SNAG
+                w.push[:] = [12.0, 0.0, 0.0]
+            elif f == 'hole_short':
+                for h in w.holes:
+                    h.depth = HOLE_SHORT_DEPTH
             elif f in ('vision_stale', 'marker_lost', 'pose_jump', 'rt_dip'):
                 w.faults.add(f)
         if f == 'driver_down':
@@ -262,7 +334,7 @@ class Arm(Node):
             tcp, q, dq = w.tcp.copy(), w.q.copy(), w.dq.copy()
             mode, driver = w.robot_mode(), self.cell.driver_up
             errors, last = set(w.errors), set(w.last_errors)
-            force = w.push + np.random.normal(0.0, 0.15, 3)
+            force = w.push + w.contact + np.random.normal(0.0, 0.15, 3)
             rate = 0.93 if 'rt_dip' in w.faults else 0.999
         now = self.get_clock().now().to_msg()
         links = [tf_msg(tcp, 'fr3_link0', 'fr3_hand_tcp', now)]
@@ -302,6 +374,15 @@ class Arm(Node):
         with self.w.lock:
             return self.w.tcp @ T_TCP_CAM, self.w.marker.copy(), set(self.w.faults)
 
+    def _target(self, cam, now):
+        """The hole block's marker, when in view: /aruco/target_pose_raw."""
+        with self.w.lock:
+            block = self.w.block.copy()
+        t_cb = np.linalg.inv(cam) @ block
+        if self.visible(t_cb):
+            t_cb[:3, 3] += np.random.normal(0.0, 0.0002, 3)
+            self.target_raw_pub.publish(pose_msg(t_cb, CALIB['child_frame'], now))
+
     def visible(self, t_cam_marker):
         p = t_cam_marker[:3, 3]
         return p[2] > 0.03 and math.degrees(math.atan2(np.hypot(p[0], p[1]), p[2])) < 35
@@ -311,6 +392,7 @@ class Arm(Node):
         if 'vision_stale' in faults:                # the vision node is down: silence
             return
         now = self.get_clock().now().to_msg()
+        self._target(cam, now)
         t_cm = np.linalg.inv(cam) @ marker
         if 'marker_lost' in faults or not self.visible(t_cm):
             self._quality(now, False)
@@ -411,6 +493,9 @@ class Impedance(Node):
                     return SetParametersResult(successful=False,
                                                reason=f'{p.name} must be within [{lo:g}, {hi:g}]')
         for p in params:
+            if p.name == 'k_pos_tool':
+                with self.w.lock:
+                    self.w.k_pos = np.array([float(v) for v in p.value])
             if p.name == 'setpoint_slew_mps':
                 slew[0] = float(p.value)
             elif p.name == 'setpoint_slew_rps':
@@ -510,6 +595,49 @@ class Franka(Node):
             with self.w.lock:
                 self.w.thresholds = list(req.upper_force_thresholds_nominal)
         return res
+
+
+class Gripper(Node):
+    """franka_gripper's move and grasp actions. A grasp at the peg's diameter
+    means the operator put the peg between the fingers: from then on the
+    contact model is on."""
+
+    def __init__(self, w):
+        super().__init__('franka_gripper')
+        self.w = w
+        cb = ReentrantCallbackGroup()
+        ActionServer(self, Move, '~/move', self._move, callback_group=cb)
+        ActionServer(self, Grasp, '~/grasp', self._grasp, callback_group=cb)
+        self.js_pub = self.create_publisher(JointState, '~/joint_states', 1)
+        self.create_timer(0.1, self._joints)
+
+    def _joints(self):
+        js = JointState()
+        js.header.stamp = self.get_clock().now().to_msg()
+        with self.w.lock:
+            half = self.w.hand_width / 2.0
+        js.name, js.position = ['fr3_finger_joint1', 'fr3_finger_joint2'], [half, half]
+        self.js_pub.publish(js)
+
+    def _move(self, gh):
+        time.sleep(0.3)
+        with self.w.lock:
+            self.w.hand_width, self.w.peg = gh.request.width, False
+        gh.succeed()
+        return Move.Result(success=True)
+
+    def _grasp(self, gh):
+        time.sleep(0.3)
+        g = gh.request
+        with self.w.lock:
+            if self.w.no_peg:                    # nothing between the fingers
+                self.w.hand_width, self.w.peg, self.w.no_peg = 0.0, False, False
+                gh.succeed()
+                return Grasp.Result(success=False, error='mock: no object grasped')
+            self.w.hand_width = g.width
+            self.w.peg = abs(g.width - KIT_PEG_D) <= max(g.epsilon.inner, 0.002)
+        gh.succeed()
+        return Grasp.Result(success=True)
 
 
 class Recovery(Node):
@@ -767,7 +895,7 @@ class MockCell:
                 self.w.errors.clear()
             self.imp = Impedance(self.w)
             self.driver_nodes = [self.imp, ControllerManager(self.w, self.imp),
-                                 Franka(self.w), Recovery(self.w)]
+                                 Franka(self.w), Recovery(self.w), Gripper(self.w)]
             for n in self.driver_nodes:
                 self.ex.add_node(n)
         else:

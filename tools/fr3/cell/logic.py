@@ -38,13 +38,15 @@ GATE_REASONS = {0: 'robot mode OTHER', 1: 'robot IDLE - no control loop',
 NORMAL, ACTIVE, WARN, FAULT = 'normal', 'active', 'warn', 'fault'
 
 TRACK_LIVE_STATES = ('starting', 'tracking', 'holding', 'stopping')
+INSERT_TARGET_MAX_AGE_S = 120.0    # = fr3_params insert_target_max_age_s (pinned by a test)
 
 # Every control the window has. enable() answers for each of them.
 POSITION_CONTROLS = ('translate', 'level', 'inplane', 'auto_converge')
 TORQUE_CONTROLS = ('preflight', 'float', 'hold', 'setpoint_minus',
                    'setpoint_plus', 'hold_here', 'track', 'release',
                    'apply_gains', 'preset', 'speed', 'track_speed', 'track_fast',
-                   'grip', 'place', 'place_b')
+                   'grip', 'place', 'place_b', 'grasp_peg', 'insert', 'extract',
+                   'release_peg')
 ALWAYS = ('stop_now', 'pause', 'stop_after', 'record')
 
 
@@ -355,8 +357,17 @@ def enable(s, st):
            'no raw pose yet' if s.raw_age is None else
            f'no raw pose for {s.raw_age * 1000:.0f} ms - the pose is a prediction')
     en = {}
+    # The peg in the block (or maybe: grip_node restarted with the Hand
+    # closed at its width): nothing may drag it sideways or up but EXTRACT.
+    peg_state = s.grip.get('peg')
+    peg = peg_state == 'true'
+    inserted = s.grip.get('inserted') == 'true'
+    in_block = (not (inserted or peg_state == 'unknown'),
+                'the peg is in the block - EXTRACT it (or RELEASE PEG) first'
+                if inserted else 'grip_node may hold the peg - RELEASE PEG or GRASP PEG first')
+    grip_idle = (s.grip.get('state') != 'busy', 'grip_node is running a sequence')
 
-    align = [idle, state, err, (s.moveit_up, 'MoveIt is down'), arm, gate,
+    align = [idle, state, err, (s.moveit_up, 'MoveIt is down'), arm, gate, in_block,
              (s.calib == 'loaded', f'no calibration ({s.calib})'), marker, raw]
     en['translate'] = _first(align)
     en['level'] = _first(align)
@@ -365,8 +376,9 @@ def enable(s, st):
     en['auto_converge'] = _first(align + [(s.z_floor_set, 'no Z floor set')])
     for name, taught in s.poses.items():
         en[f'goto:{name}'] = _first([idle, state, err, (s.moveit_up, 'MoveIt is down'),
-                                     arm, gate, (taught, f'"{name}" is not taught yet '
-                                                 '- TEACH it in settings')])
+                                     arm, gate, in_block,
+                                     (taught, f'"{name}" is not taught yet '
+                                              '- TEACH it in settings')])
 
     stationary = s.dq_max is not None and s.dq_max <= st.stationary_rad_s
     en['preflight'] = _first([
@@ -393,7 +405,7 @@ def enable(s, st):
               # grip_node's own word, not only this panel's busy flag: a
               # panel restarted mid-GRIP must not start TRACK under it.
               (s.grip.get('state') != 'busy', 'grip_node is running a sequence')]
-    en['setpoint_minus'] = _first(torque + [move])
+    en['setpoint_minus'] = _first(torque + [move, in_block])
     en['setpoint_plus'] = en['setpoint_minus']
     en['hold_here'] = _first(torque)
 
@@ -420,13 +432,15 @@ def enable(s, st):
              f'{st.track_max_lead_mm:g} mm lead cap - with over lead \'{s.over_lead_policy}\' '
              'it would not move: ALIGN closer, or set over lead to clamp')]
         en['track'] = _first(torque + [
-            move, (s.track_node_up, 'the tracking node is not running')] + seen)
+            move, in_block, (s.track_node_up, 'the tracking node is not running')] + seen)
 
     # GRIP drives the equilibrium like TRACK does: never both.
     holding_cube = s.grip.get('holding') == 'true'
     grip_up = (s.grip_node_up, 'grip_node is not running - relaunch fr3_cell')
     en['grip'] = _first(torque + [move, grip_up, marker,
-                                  (not holding_cube, 'already holding a cube - PLACE it first')])
+                                  (not holding_cube, 'already holding a cube - PLACE it first'),
+                                  (peg_state in (None, 'false'),
+                                   'holding the peg (or maybe) - RELEASE PEG first')])
     en['place'] = _first(torque + [move, grip_up,
                                    (holding_cube, 'not holding a cube - GRIP one first')])
     age = s.grip_target_age
@@ -437,6 +451,24 @@ def enable(s, st):
                                      (age is None or age <= st.grip_target_max_age_s,
                                       f'target B was last seen {age or 0:.0f} s ago - bring it '
                                       'into view again')])
+    # Peg-in-hole: the hole block is the target marker (target_marker_id:=3).
+    en['grasp_peg'] = _first([idle, grip_up, grip_idle, (not trk, 'tracking - end TRACK first'),
+                              (not holding_cube, 'holding a cube - PLACE it first'),
+                              (not peg, 'already holding the peg'),
+                              (not inserted, 'the peg is in the block - EXTRACT it first')])
+    en['insert'] = _first(torque + [move, grip_up, (peg, 'GRASP PEG first'),
+                                    (not inserted, 'the peg is in the block - EXTRACT it '
+                                                   'first'),
+                                    (age is not None, 'the hole block has not been seen - bring '
+                                                      'its marker into view (target id 3)'),
+                                    (age is None or age <= INSERT_TARGET_MAX_AGE_S,
+                                     f'the hole block was last seen {age or 0:.0f} s ago - '
+                                     'bring it into view again')])
+    en['extract'] = _first(torque + [move, grip_up,
+                                     (inserted, 'no peg in the block - INSERT first')])
+    en['release_peg'] = _first([idle, grip_up, grip_idle, (not trk, 'tracking - end TRACK first'),
+                                (not holding_cube, 'holding a cube, not the peg - PLACE it'),
+                                (peg or peg_state == 'unknown', 'not holding the peg')])
 
     # RELEASE stays pressable while the controller manager is silent: the Tk panel's
     # RELEASE always was, and a flaky poll must never strand the operator.
@@ -445,12 +477,16 @@ def enable(s, st):
     load = under_load(s, st)
     gains = [idle, (s.params_ok, 'controller parameters unavailable'),
              (not trk, 'the tracking node owns the gains until TRACK ends'),
+             (grip_idle[0], 'grip_node owns the gains while it runs (INSERT/EXTRACT '
+                            'put yours back at the end)'),
              (load is None, load or '')]
     en['preset'] = _first(gains)
     en['apply_gains'] = _first(gains + [(s.gains_valid, 'a gain is out of range'),
                                         (s.gains_pending, 'nothing to apply')])
     en['speed'] = _first([(not (imp_on and trk),
-                           'during TRACK the TRACK SPEED slider sets the limit')])
+                           'during TRACK the TRACK SPEED slider sets the limit'),
+                          # the slew is what INSERT's relax waits on
+                          (grip_idle[0], 'grip_node is running a sequence')])
     # Before TRACK it only stores the value; while tracking it writes live.
     en['track_speed'] = _first([(not trk or s.params_ok,
                                  'controller parameters unavailable')])

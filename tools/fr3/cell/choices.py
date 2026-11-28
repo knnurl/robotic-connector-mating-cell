@@ -27,3 +27,6 @@ GAIN_UNITS = {'k_xy': 'N/m', 'k_z': 'N/m', 'k_rp': 'Nm/rad', 'k_yaw': 'Nm/rad', 
 MAX_LEAD_MM = 60.0
 CONTACT_N = 20.0            # core.CONTACT_WRENCH[0], sent by PRE-FLIGHT
 REFLEX_N = 40.0             # core.COLLISION_WRENCH[0]
+
+# INSERT's holes: the kit's nominal clearances (mm), holes 1-3.
+INSERT_HOLES = ['0.5', '0.2', '0.1']

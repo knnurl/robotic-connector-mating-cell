@@ -118,6 +118,11 @@ inline void servo_twist(const tf2::Vector3 &pos_err, const tf2::Quaternion &rot_
 // the insertion direction) and the lateral remainder magnitude. Used to
 // tell "seated" (axial reaction) from "snagged" (lateral load) during the
 // insertion stroke.
+// WARNING (2026-10-20): this assumes the wrench is the REACTION on the arm.
+// The FR3's O_F_ext_hat_K is the force the ARM applies to the world (PLACE AT
+// B set-downs: -5.8 N in base z with tool Z down), so with that topic the
+// axial sign here is inverted. Only the archived mating_node uses this; the
+// peg-in-hole insertion (tools/fr3/cell/insert_logic.py) has its own.
 inline void wrench_axial_lateral(const tf2::Vector3 &force, const tf2::Vector3 &tool_z,
                                  double &axial, double &lateral)
 {

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="210.0mm" height="297.0mm" viewBox="0 0 210.0 297.0">
+<rect width="210.0" height="297.0" fill="white"/>
+<text x="105.0" y="30" text-anchor="middle" font-size="3.5" font-family="DejaVu Sans, sans-serif">ArUco DICT_6X6_250 id 3, 21.0 mm - insertion hole block marker card</text>
+<text x="105.0" y="37" text-anchor="middle" font-size="3.5" font-family="DejaVu Sans, sans-serif">Print at 100 % / actual size (no fit to page): the bar below must measure 50.0 mm.</text>
+<text x="105.0" y="44" text-anchor="middle" font-size="3.5" font-family="DejaVu Sans, sans-serif">Cut along the grey line, corner included. The card fits the pocket one way only:</text>
+<text x="105.0" y="51" text-anchor="middle" font-size="3.5" font-family="DejaVu Sans, sans-serif">marker top edge (+Y) toward the holes.</text>
+<text x="105.0" y="132.2" text-anchor="middle" font-size="3.5" font-family="DejaVu Sans, sans-serif">TOP - toward the holes</text>
+<rect x="94.5" y="138.0" width="21.0" height="21.0" fill="black" shape-rendering="crispEdges"/>
+<path d="M97.1250 140.6250h2.6250v2.6250h-2.6250zM99.7500 140.6250h2.6250v2.6250h-2.6250zM107.6250 140.6250h2.6250v2.6250h-2.6250zM99.7500 143.2500h2.6250v2.6250h-2.6250zM110.2500 143.2500h2.6250v2.6250h-2.6250zM97.1250 145.8750h2.6250v2.6250h-2.6250zM102.3750 145.8750h2.6250v2.6250h-2.6250zM105.0000 145.8750h2.6250v2.6250h-2.6250zM97.1250 148.5000h2.6250v2.6250h-2.6250zM99.7500 148.5000h2.6250v2.6250h-2.6250zM99.7500 151.1250h2.6250v2.6250h-2.6250zM102.3750 151.1250h2.6250v2.6250h-2.6250zM107.6250 151.1250h2.6250v2.6250h-2.6250zM99.7500 153.7500h2.6250v2.6250h-2.6250zM102.3750 153.7500h2.6250v2.6250h-2.6250zM105.0000 153.7500h2.6250v2.6250h-2.6250zM107.6250 153.7500h2.6250v2.6250h-2.6250z" fill="white" shape-rendering="crispEdges"/>
+<polygon points="92.7000,136.2000 117.3000,136.2000 117.3000,160.8000 94.7000,160.8000 92.7000,158.8000" fill="none" stroke="#999999" stroke-width="0.1"/>
+<path d="M80.0 183.79999999999998v4M80.0 185.79999999999998h50M130.0 183.79999999999998v4" fill="none" stroke="black" stroke-width="0.2"/>
+<text x="105.0" y="191.79999999999998" text-anchor="middle" font-size="3.5" font-family="DejaVu Sans, sans-serif">50.0 mm</text>
+</svg>

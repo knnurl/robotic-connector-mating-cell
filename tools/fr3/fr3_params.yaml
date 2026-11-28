@@ -230,6 +230,59 @@
     grip_raw_timeout_s: 0.25            # s; GRIP needs a raw detection this fresh
     grip_joint_margin_rad: 0.05         # rad; a joint this close to its stop halts the grip
 
+    # --- Peg-in-hole (grip_node ~/insert; INSERTION_PLAN.md) -----------------
+    # The kit (hardware/insertion_kit/out/kit_frames.yaml; pinned by a test):
+    # the hole block is the TARGET marker - launch with target_marker_id:=3.
+    insert_hole: 1.0                    # 1 = 0.5 mm, 2 = 0.2 mm, 3 = 0.1 mm nominal clearance
+    insert_holes_marker_m: [-0.030, 0.0276, 0.0006, 0.0, 0.0276, 0.0006, 0.030, 0.0276, 0.0006]
+    insert_hole_depth_m: 0.025
+    insert_peg_diameter_m: 0.020
+    insert_grip_from_tip_m: 0.045       # the Hand holds the peg this far above its tip
+    insert_grasp_force_n: 40.0
+    # Gains while inserting, applied atomically and restored after (soft
+    # sideways so the chamfer centres the peg).
+    insert_k_pos_tool: [400.0, 400.0, 800.0]
+    insert_k_rot_tool: [15.0, 15.0, 30.0]
+    insert_damping_ratio: 1.0
+    insert_target_max_age_s: 120.0
+    insert_approach_tol_m: 0.003        # settle the approach this close; the descent centres the tip on the axis
+    insert_approach_tol_deg: 0.5        # ... and this straight: a 2-3 deg tilt jams the 0.1-0.2 mm holes
+    insert_approach_settle_s: 15.0      # time to settle that tightly (friction; grip_settle_s is 8)
+    # insert_logic.InsertParams (pinned to it by test_insert_logic.py). Contact 6 N
+    # against the measured free-motion noise (p95 0.9 N, worst window 4.6 N at
+    # 2-8 mm/s); push <= k_z x lead; every outcome relaxes at the tip.
+    insert_approach_m: 0.030            # start this far above the hole's top face
+    insert_descend_mps: 0.005           # equilibrium speed along the axis (force judged <= 5 mm/s)
+    insert_lead_m: 0.010                # max equilibrium lead along the axis: push <= k_z * lead_m
+    insert_contact_n: 6.0               # axial force that is contact (noise p95 0.9 N at 2-8 mm/s)
+    insert_stall_frac: 0.95             # ... or the equilibrium at its full lead (saturated)
+    insert_stall_s: 0.5                 # ... with no progress for this long (friction holds the rest)
+    insert_top_tol_m: 0.004             # vision's height tolerance: blocked this far above it -> abort
+    insert_entry_m: 0.007               # a FIRST block shallower than this (tol + chamfer) -> search
+    insert_drop_m: 0.001                # deeper than the contact by this during a search -> dropped in
+    insert_seat_margin_m: 0.004         # seated within this of the hole depth (from the top touched)
+    insert_overshoot_m: 0.004           # deeper than the hole by this: not in the hole at all -> abort
+    insert_jam_s: 1.0                   # inside the hole, blocked with no progress this long -> jam
+    insert_jam_progress_m: 0.0005       # what counts as progress
+    insert_settle_s: 1.0                # at full depth without the bottoming force: wait this long
+    insert_spiral_pitch_m: 0.001        # distance between spiral turns
+    insert_spiral_radius_m: 0.004       # search out to this radius around the contact point
+    insert_search_mps: 0.005            # speed along the spiral (and of the lateral re-centring)
+    insert_search_follow_m: 0.001       # the spiral advances only while the tip is this close
+    insert_search_stuck_s: 4.0          # the tip not following for this long -> miss
+    insert_search_timeout_s: 40.0       # the whole search (stick-slip creeping round it) -> miss
+    insert_fast_mps: 0.010              # tip faster: no contact/snag judged that tick, the search lead bleeds
+    insert_search_bleed_mps: 0.025      # how fast the search's lead bleeds on a lurch
+    insert_search_ki: 20.0              # 1/s the search's lead integrator on the tip's error
+    insert_search_lead_max_m: 0.020     # the lead's cap: 8 N at 400 N/m
+    insert_snag_n: 10.0                 # lateral force that is a snag (backstop: search leads <= 8 N)
+    insert_abort_n: 20.0                # any |dF| above this stops (controller cap 30 N, reflex 40 N)
+    insert_timeout_s: 90.0              # the whole insertion
+    insert_extract_mps: 0.005           # pulling out
+    insert_extract_lead_m: 0.010        # max equilibrium lead when pulling out
+    insert_extract_stall_s: 2.0         # no progress this long at full pull -> stuck
+    insert_extract_timeout_s: 30.0      # the whole extraction
+
     # Gain profile (TRACKING_SPEC.md section 4 C1). Sent as ONE atomic
     # set_parameters request; the controller's GainLimits still reject the
     # set as a whole. ~/stop_tracking restores whatever the controller had

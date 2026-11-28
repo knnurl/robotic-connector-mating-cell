@@ -126,7 +126,9 @@ class LiveBackend:
                 'track': (c.start_tracking,), 'release': (c.release,),
                 'recover': (c.recover,), 'reload_calib': (c.load_calib,),
                 'auto_floor': (c.auto_floor,), 'grip': (c.grip,), 'place': (c.place,),
-                'place_b': (c.place_at,)}
+                'place_b': (c.place_at,), 'grasp_peg': (c.peg, 'grasp_peg'),
+                'insert': (c.peg, 'insert'), 'extract': (c.peg, 'extract'),
+                'release_peg': (c.peg, 'release_peg')}
         if name in ('translate', 'level', 'inplane', 'auto_converge'):
             c.run(name, c.start_align, name)
         elif name.startswith('goto:'):
